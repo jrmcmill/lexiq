@@ -3,8 +3,11 @@ from src.rag.embedder import Embedder
 from src.rag.reranker import Reranker
 from src.rag.bm25_index import BM25Index
 from src.rag.citation_graph import CitationGraph
+from src.rag.hyde import hyde_prompt
+from src.rag.freshness import compute_freshness_score
+from src.agent.jurisdiction_detector import detect_jurisdiction
 from src.config import Config
-from src.observability.logger import get_logger
+from src.observability.logger import get_logger, timing_span
 
 logger = get_logger(__name__)
 
@@ -34,6 +37,8 @@ class Retriever:
         self.reranker = Reranker()
         self.retrieval_debug = Config.RETRIEVAL_DEBUG
         self.citation_graph = CitationGraph()
+        self._hyde_cache: dict[str, str] = {}
+        self._document_context_cache: dict[tuple, dict] = {}
         if Config.ENABLE_CITATION_GRAPH:
             self.citation_graph.load()
         # load BM25 indexes (if present)
@@ -335,6 +340,8 @@ class Retriever:
                 'source_id': item.get('source_id'),
                 'provenance': item.get('provenance') or {},
                 'source_kind': source_kind,
+                'treatment': item.get('treatment'),
+                'treatment_confidence': item.get('confidence'),
             }
             candidate_map[key] = candidate
             return candidate
@@ -361,6 +368,9 @@ class Retriever:
             candidate['source_id'] = item.get('source_id')
         if item.get('provenance') and not candidate.get('provenance'):
             candidate['provenance'] = item.get('provenance')
+        if item.get('treatment') and candidate.get('treatment') in (None, '', 'cited'):
+            candidate['treatment'] = item.get('treatment')
+            candidate['treatment_confidence'] = item.get('confidence')
         return candidate
 
     def _fetch_graph_documents(self, node_info: dict, source_kind: str) -> list[dict]:
@@ -395,6 +405,8 @@ class Retriever:
                 'source_id': chunk_id,
                 'provenance': {'graph_node_id': node_info.get('node_id'), 'graph_relation': node_info.get('relation')},
                 'source_kind': source_kind,
+                'treatment': node_info.get('treatment'),
+                'confidence': node_info.get('confidence'),
             })
         return out
 
@@ -410,11 +422,12 @@ class Retriever:
         if not seed_nodes:
             return results, {'graph_expanded': 0}
 
-        expansions = self.citation_graph.expand(
-            seed_nodes,
-            max_hops=Config.CITATION_GRAPH_HOPS,
-            max_nodes=Config.CITATION_GRAPH_MAX_NODES,
-        )
+        with timing_span(logger, "retrieval.graph_expansion"):
+            expansions = self.citation_graph.expand(
+                seed_nodes,
+                max_hops=Config.CITATION_GRAPH_HOPS,
+                max_nodes=Config.CITATION_GRAPH_MAX_NODES,
+            )
         if not expansions:
             return results, {'graph_expanded': 0}
 
@@ -441,7 +454,8 @@ class Retriever:
         candidate_ordered = sorted(candidates, key=lambda item: item.get('hybrid_score', 0.0), reverse=True)
         rerank_limit = min(len(candidate_ordered), max(n_results, Config.RERANK_TOP_K, n_results * 2))
         try:
-            reranked = self.reranker.rerank(query, candidate_ordered, top_k=rerank_limit)
+            with timing_span(logger, "retrieval.rerank"):
+                reranked = self.reranker.rerank(query, candidate_ordered, top_k=rerank_limit)
         except Exception as exc:
             logger.warning(f"Reranker failed, falling back to hybrid scores: {exc}")
             reranked = candidate_ordered[:rerank_limit]
@@ -458,6 +472,9 @@ class Retriever:
         min_rerank = min(raw_scores) if raw_scores else None
         max_rerank = max(raw_scores) if raw_scores else None
         hybrid_weight, rerank_weight = self._rerank_blend_weights(source_kind)
+        jurisdiction_hint = detect_jurisdiction(query) if getattr(Config, 'ENABLE_JURISDICTION_DETECTION', False) else None
+        rapid_change_terms = ('digital', 'privacy', 'ai', 'internet', 'social media', 'cryptocurrency', 'data breach')
+        rapid_change_query = any(term in self._normalize_query(query) for term in rapid_change_terms)
 
         scored_results = []
         for item in reranked:
@@ -469,11 +486,60 @@ class Retriever:
             else:
                 rerank_norm = 1.0
 
-            hybrid_score = max(0.0, min(1.0, self._safe_float(item.get('hybrid_score')) or 0.0))
+            metadata = item.get('metadata') or {}
+            treatment = str(item.get('treatment') or metadata.get('treatment') or '').lower()
+            treatment_multiplier = 1.0
+            treatment_tag = ''
+            if treatment == 'overruled':
+                treatment_multiplier = 0.1
+                treatment_tag = '⚠ possibly overruled'
+            elif treatment == 'criticized':
+                treatment_multiplier = 0.6
+                treatment_tag = '⚠ criticized'
+            elif treatment == 'distinguished':
+                treatment_multiplier = 0.75
+                treatment_tag = 'distinguished'
+            elif treatment == 'limited':
+                treatment_multiplier = 0.8
+                treatment_tag = 'limited'
+            elif treatment == 'followed':
+                treatment_multiplier = 1.15
+                treatment_tag = '✓ followed'
+
+            with timing_span(logger, "retrieval.freshness_jurisdiction"):
+                freshness_score = 0.7
+                if getattr(Config, 'ENABLE_FRESHNESS_SCORING', False):
+                    freshness_score = compute_freshness_score(metadata.get('decision_date') or metadata.get('date_filed') or metadata.get('date'))
+                    freshness_alpha = float(getattr(Config, 'FRESHNESS_ALPHA', 0.25))
+                    rerank_norm *= (freshness_alpha * freshness_score + (1.0 - freshness_alpha))
+
+                jurisdiction_multiplier = 1.0
+                if jurisdiction_hint and jurisdiction_hint.confidence >= 0.6:
+                    court_text = ' '.join(str(metadata.get(field) or '') for field in ('court', 'court_name', 'jurisdiction', 'court_level')).lower()
+                    if jurisdiction_hint.level == 'scotus' or 'supreme court' in court_text or 'scotus' in court_text:
+                        jurisdiction_multiplier = 1.3
+                    elif jurisdiction_hint.level == 'circuit' and jurisdiction_hint.circuit:
+                        if jurisdiction_hint.circuit.lower() in court_text or jurisdiction_hint.circuit.replace('th', '') in court_text:
+                            jurisdiction_multiplier = 1.3
+                    elif jurisdiction_hint.level == 'state' and jurisdiction_hint.state:
+                        if jurisdiction_hint.state.lower() in court_text or jurisdiction_hint.state.lower() in str(metadata.get('state', '')).lower():
+                            jurisdiction_multiplier = 1.3
+                    elif jurisdiction_hint.level == 'federal':
+                        if any(token in court_text for token in ('federal', 'district', 'appeals', 'circuit', 'supreme court')):
+                            jurisdiction_multiplier = 1.3
+
+                if jurisdiction_hint and jurisdiction_hint.level == 'scotus':
+                    jurisdiction_multiplier = 1.3
+
             graph_score = max(0.0, min(1.0, self._safe_float(item.get('graph_score')) or 0.0))
+            if treatment_multiplier != 1.0:
+                graph_score = max(0.0, min(1.0, graph_score * treatment_multiplier))
+
+            hybrid_score = max(0.0, min(1.0, self._safe_float(item.get('hybrid_score')) or 0.0))
             graph_weight = self._graph_blend_weight(source_kind)
             base_weight = max(0.0, 1.0 - graph_weight)
             evidence_score = base_weight * ((hybrid_weight * hybrid_score) + (rerank_weight * rerank_norm)) + (graph_weight * graph_score)
+            evidence_score *= jurisdiction_multiplier
             authority_score = self._safe_float(item.get('authority_score'))
             if authority_score is None:
                 authority_score, authority_tier, authority_notes = self._authority_profile(source_kind, item.get('metadata') or {})
@@ -483,6 +549,28 @@ class Retriever:
             authority_score = max(0.0, min(1.0, authority_score or 0.0))
             authority_weight = self._authority_weight(source_kind)
             final_score = ((1.0 - authority_weight) * evidence_score) + (authority_weight * authority_score)
+            if treatment_tag:
+                item['treatment_tag'] = treatment_tag
+            if rapid_change_query and (metadata.get('decision_date') or metadata.get('date_filed') or metadata.get('date')):
+                try:
+                    from datetime import date as _date, datetime as _datetime
+                    date_text = metadata.get('decision_date') or metadata.get('date_filed') or metadata.get('date')
+                    parsed = None
+                    for fmt in ('%Y-%m-%d', '%B %d, %Y', '%b %d, %Y'):
+                        try:
+                            parsed = _datetime.strptime(str(date_text), fmt).date()
+                            break
+                        except Exception:
+                            pass
+                    if parsed is None:
+                        try:
+                            parsed = _datetime.fromisoformat(str(date_text)).date()
+                        except Exception:
+                            parsed = None
+                    if parsed and (_date.today() - parsed).days > (365 * 20):
+                        item['older_authority_tag'] = '⚠ older authority'
+                except Exception:
+                    pass
             # compute contribution breakdown for transparency
             try:
                 weights = self._source_weights(source_kind, query)
@@ -522,6 +610,11 @@ class Retriever:
                 'authority_score': authority_score,
                 'authority_tier': item.get('authority_tier', 'medium' if authority_score >= 0.7 else 'low'),
                 'authority_notes': item.get('authority_notes', ''),
+                'treatment': item.get('treatment'),
+                'treatment_tag': item.get('treatment_tag', ''),
+                'freshness_score': freshness_score,
+                'jurisdiction_multiplier': jurisdiction_multiplier,
+                'older_authority_tag': item.get('older_authority_tag', ''),
                 'contributions': contributions,
                 'source_id': item.get('source_id'),
                 'provenance': item.get('provenance') or {},
@@ -589,7 +682,7 @@ class Retriever:
             if date_before:
                 ands.append({"date_filed": {"$lte": date_before}})
 
-            query_variants = self._expand_query_variants(query, aggressive=aggressive)
+            query_variants, hyde_trace = self._query_variants_with_hyde(query, aggressive=aggressive)
             docs, trace = self._collect_candidates(
                 collection=self.indexer.cases,
                 query_variants=query_variants,
@@ -600,6 +693,7 @@ class Retriever:
             )
             docs, graph_trace = self._expand_with_citation_graph(docs, 'cases')
             trace.update(graph_trace)
+            trace.update(hyde_trace)
 
             if not docs:
                 logger.warning(f"No case results above relevance threshold {Config.RETRIEVAL_MIN_DISTANCE}")
@@ -619,7 +713,7 @@ class Retriever:
 
     def retrieve_statutes(self, query: str, n_results: int = 20, debug: bool = False, aggressive: bool = False):
         try:
-            query_variants = self._expand_query_variants(query, aggressive=aggressive)
+            query_variants, hyde_trace = self._query_variants_with_hyde(query, aggressive=aggressive)
             docs, trace = self._collect_candidates(
                 collection=self.indexer.statutes,
                 query_variants=query_variants,
@@ -629,6 +723,7 @@ class Retriever:
             )
             docs, graph_trace = self._expand_with_citation_graph(docs, 'statutes')
             trace.update(graph_trace)
+            trace.update(hyde_trace)
 
             if not docs:
                 logger.warning(f"No statute results above relevance threshold {Config.RETRIEVAL_MIN_DISTANCE}")
@@ -646,7 +741,7 @@ class Retriever:
 
     def retrieve_textbooks(self, query: str, n_results: int = 20, debug: bool = False, aggressive: bool = False):
         try:
-            query_variants = self._expand_query_variants(query, aggressive=aggressive)
+            query_variants, hyde_trace = self._query_variants_with_hyde(query, aggressive=aggressive)
             docs, trace = self._collect_candidates(
                 collection=self.indexer.textbooks,
                 query_variants=query_variants,
@@ -654,6 +749,7 @@ class Retriever:
                 bm25_index=self.bm25_textbooks,
                 source_kind='textbooks',
             )
+            trace.update(hyde_trace)
 
             if not docs:
                 logger.warning(f"No textbook results above relevance threshold {Config.RETRIEVAL_MIN_DISTANCE}")
@@ -671,7 +767,7 @@ class Retriever:
 
     def retrieve_regulations(self, query: str, n_results: int = 20, debug: bool = False, aggressive: bool = False):
         try:
-            query_variants = self._expand_query_variants(query, aggressive=aggressive)
+            query_variants, hyde_trace = self._query_variants_with_hyde(query, aggressive=aggressive)
             docs, trace = self._collect_candidates(
                 collection=self.indexer.regs,
                 query_variants=query_variants,
@@ -681,6 +777,7 @@ class Retriever:
             )
             docs, graph_trace = self._expand_with_citation_graph(docs, 'regs')
             trace.update(graph_trace)
+            trace.update(hyde_trace)
 
             if not docs:
                 logger.warning(f"No regulation results above relevance threshold {Config.RETRIEVAL_MIN_DISTANCE}")
@@ -779,6 +876,168 @@ class Retriever:
                 return ('regulation', cite)
         return ('regulation', result.get('text', ''))
 
+    def _chunk_source_id(self, result: dict) -> str:
+        if not isinstance(result, dict):
+            return ''
+        metadata = result.get('metadata') if isinstance(result.get('metadata'), dict) else {}
+        provenance = result.get('provenance') if isinstance(result.get('provenance'), dict) else {}
+        candidates = [
+            result.get('source_id'),
+            metadata.get('source_id'),
+            metadata.get('chunk_id'),
+            metadata.get('id'),
+            provenance.get('source_id'),
+            provenance.get('chunk_id'),
+            provenance.get('node_id'),
+            provenance.get('graph_node_id'),
+        ]
+        for candidate in candidates:
+            if candidate is not None and str(candidate).strip():
+                return str(candidate).strip()
+        return ''
+
+    def _document_context_where_clause(self, source_kind: str, metadata: dict, source_id: str | None = None) -> dict | None:
+        meta = metadata if isinstance(metadata, dict) else {}
+        normalized = self._normalize_graph_source_kind(source_kind)
+
+        if normalized == 'cases':
+            parent_id = meta.get('parent_opinion_id') or source_id
+            return {'parent_opinion_id': {'$eq': parent_id}} if parent_id else None
+
+        if normalized == 'statutes':
+            clauses = []
+            for field in ('title_number', 'section_number', 'package_id', 'granule_id'):
+                value = meta.get(field)
+                if value not in (None, ''):
+                    clauses.append({field: {'$eq': value}})
+            if clauses:
+                return {'$and': clauses} if len(clauses) > 1 else clauses[0]
+            return None
+
+        if normalized == 'regs':
+            clauses = []
+            for field in ('cfr_title', 'cfr_part', 'cfr_section'):
+                value = meta.get(field)
+                if value not in (None, ''):
+                    clauses.append({field: {'$eq': value}})
+            if clauses:
+                return {'$and': clauses} if len(clauses) > 1 else clauses[0]
+            return None
+
+        if normalized == 'textbooks':
+            for field in ('textbook_id', 'source_filename', 'book_title'):
+                value = meta.get(field)
+                if value not in (None, ''):
+                    return {field: {'$eq': value}}
+            return None
+
+        return None
+
+    def build_document_context(self, result: dict, source_kind: str, secondary_window: int = 1,
+                               tertiary_char_limit: int | None = None) -> dict:
+        collection = self._source_collection(source_kind)
+        if not collection or not isinstance(result, dict):
+            return {}
+
+        metadata = result.get('metadata') if isinstance(result.get('metadata'), dict) else {}
+        source_id = self._chunk_source_id(result)
+        cache_key = (
+            self._normalize_graph_source_kind(source_kind),
+            metadata.get('parent_opinion_id'),
+            metadata.get('title_number'),
+            metadata.get('section_number'),
+            metadata.get('package_id'),
+            metadata.get('granule_id'),
+            metadata.get('cfr_title'),
+            metadata.get('cfr_part'),
+            metadata.get('cfr_section'),
+            metadata.get('textbook_id') or metadata.get('source_filename') or metadata.get('book_title'),
+            source_id,
+        )
+        cached = self._document_context_cache.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+
+        where = self._document_context_where_clause(source_kind, metadata, source_id=source_id)
+        try:
+            if where is not None:
+                payload = collection.get(where=where)
+            elif source_id:
+                payload = collection.get(ids=[source_id])
+            else:
+                payload = {}
+        except Exception:
+            payload = {}
+
+        documents = payload.get('documents', []) or []
+        metadatas = payload.get('metadatas', []) or []
+        ids = payload.get('ids', []) or []
+        chunks = []
+        for chunk_id, doc, meta in zip(ids, documents, metadatas):
+            if not isinstance(doc, str) or not isinstance(meta, dict):
+                continue
+            try:
+                chunk_index = int(meta.get('chunk_index')) if meta.get('chunk_index') is not None else None
+            except Exception:
+                chunk_index = None
+            try:
+                page_number = int(meta.get('page_number')) if meta.get('page_number') is not None else None
+            except Exception:
+                page_number = None
+            chunks.append({
+                'chunk_id': str(chunk_id),
+                'text': doc,
+                'metadata': meta,
+                'chunk_index': chunk_index,
+                'page_number': page_number,
+            })
+
+        if not chunks:
+            return {}
+
+        def _sort_key(item: dict):
+            chunk_index = item.get('chunk_index')
+            page_number = item.get('page_number')
+            primary = chunk_index if chunk_index is not None else page_number if page_number is not None else 10**9
+            return (primary, item.get('chunk_id', ''))
+
+        chunks.sort(key=_sort_key)
+        primary_chunk = None
+        if source_id:
+            primary_chunk = next((item for item in chunks if item.get('chunk_id') == source_id), None)
+        if primary_chunk is None and metadata.get('chunk_index') is not None:
+            try:
+                target_index = int(metadata.get('chunk_index'))
+                primary_chunk = next((item for item in chunks if item.get('chunk_index') == target_index), None)
+            except Exception:
+                primary_chunk = None
+        if primary_chunk is None and result.get('text'):
+            normalized_text = ' '.join(str(result.get('text', '')).split()).lower()
+            primary_chunk = next((item for item in chunks if ' '.join(item.get('text', '').split()).lower() == normalized_text), None)
+        if primary_chunk is None:
+            primary_chunk = chunks[0]
+
+        primary_index = chunks.index(primary_chunk)
+        window = max(0, int(secondary_window))
+        secondary_chunks = chunks[max(0, primary_index - window):primary_index] + chunks[primary_index + 1:primary_index + 1 + window]
+        secondary_context = '\n\n'.join(item['text'] for item in secondary_chunks if item.get('text'))
+        tertiary_context = '\n\n'.join(item['text'] for item in chunks if item.get('text'))
+        if tertiary_char_limit is None:
+            tertiary_char_limit = getattr(Config, 'MAX_FULL_TEXT_CHARS', 20000)
+        if tertiary_context and len(tertiary_context) > tertiary_char_limit:
+            tertiary_context = tertiary_context[:tertiary_char_limit].rstrip() + '\n...'
+
+        context = {
+            'source_id': source_id or primary_chunk.get('chunk_id') or '',
+            'primary_chunk_id': primary_chunk.get('chunk_id', ''),
+            'secondary_context': secondary_context,
+            'tertiary_context': tertiary_context,
+            'document_chunk_count': len(chunks),
+            'neighbor_chunk_ids': [item.get('chunk_id', '') for item in secondary_chunks if item.get('chunk_id')],
+        }
+        self._document_context_cache[cache_key] = dict(context)
+        return context
+
     def retrieve_by_title(self, query: str, source: str = 'cases', n_results: int = 10) -> list[dict]:
         """Search titles (case names, statute headings, regulation headings) using BM25 and return linked documents."""
         try:
@@ -874,6 +1133,62 @@ class Retriever:
         limit = self.MAX_AGGRESSIVE_QUERY_VARIANTS if aggressive else self.MAX_QUERY_VARIANTS
         return variants[:limit]
 
+    def _hyde_passage(self, query: str) -> str | None:
+        if not Config.ENABLE_HYDE:
+            return None
+
+        normalized = self._normalize_query(query)
+        if not normalized:
+            return None
+
+        cached = self._hyde_cache.get(normalized)
+        if cached is not None:
+            return cached
+
+        passage = hyde_prompt(query)
+        if not passage:
+            return None
+
+        self._hyde_cache[normalized] = passage
+        return passage
+
+    def _query_variants_with_hyde(self, query: str, aggressive: bool = False) -> tuple[list[str], dict]:
+        variants = self._expand_query_variants(query, aggressive=aggressive)
+        trace = {
+            'hyde_enabled': bool(Config.ENABLE_HYDE),
+            'hyde_attempted': False,
+            'hyde_used': False,
+            'hyde_fallback': False,
+            'hyde_length': 0,
+        }
+
+        if not Config.ENABLE_HYDE:
+            return variants, trace
+
+        trace['hyde_attempted'] = True
+        hyde_text = self._hyde_passage(query)
+        if not hyde_text:
+            trace['hyde_fallback'] = True
+            return variants, trace
+
+        trace['hyde_length'] = len(hyde_text.split())
+        query_norm = self._normalize_query(query)
+        hyde_norm = self._normalize_query(hyde_text)
+        if hyde_norm and hyde_norm != query_norm:
+            combined = []
+            seen = set()
+            for candidate in [variants[0] if variants else query, hyde_text, *variants[1:]]:
+                normalized_candidate = self._normalize_query(candidate)
+                if not normalized_candidate or normalized_candidate in seen:
+                    continue
+                seen.add(normalized_candidate)
+                combined.append(candidate)
+            trace['hyde_used'] = True
+            return combined, trace
+
+        trace['hyde_fallback'] = True
+        return variants, trace
+
     def _normalize_query(self, value: str) -> str:
         return ' '.join((value or '').replace('§', 'section').split()).strip().lower()
 
@@ -948,19 +1263,25 @@ class Retriever:
                 query_kwargs = {'query_embeddings': [emb], 'n_results': limit}
                 if where:
                     query_kwargs['where'] = where
-                res = collection.query(**query_kwargs)
+                with timing_span(logger, "retrieval.dense"):
+                    res = collection.query(**query_kwargs)
             except Exception:
                 continue
 
             documents = res.get('documents', [[]])[0] if res.get('documents') else []
             metadatas = res.get('metadatas', [[]])[0] if res.get('metadatas') else []
             distances = res.get('distances', [[]])[0] if res.get('distances') else []
+            ids = res.get('ids', [[]])[0] if res.get('ids') else []
+            if not ids:
+                ids = [None] * max(len(documents), len(metadatas), len(distances))
 
-            for d, m, dist in zip(documents, metadatas, distances):
+            for candidate_id, d, m, dist in zip(ids, documents, metadatas, distances):
                 if isinstance(d, str) and isinstance(m, dict):
                     if dist <= min_dist:
                         key = key_fn({'text': d, 'metadata': m})
                         candidate = ensure_candidate(key, d, m)
+                        if candidate_id and not candidate.get('source_id'):
+                            candidate['source_id'] = candidate_id
                         semantic_score = self._distance_to_similarity(dist)
                         candidate['semantic_score'] = max(candidate.get('semantic_score', 0.0), semantic_score)
                         candidate['distance'] = dist if candidate.get('distance') is None else min(candidate['distance'], dist)
@@ -975,7 +1296,8 @@ class Retriever:
             bm25_scores_by_id: dict[str, float] = {}
             for variant in query_variants:
                 try:
-                    top_pairs = bm25_index.query(variant, top_k=expansion_limit)
+                    with timing_span(logger, "retrieval.bm25"):
+                        top_pairs = bm25_index.query(variant, top_k=expansion_limit)
                 except Exception:
                     top_pairs = []
                 if not top_pairs:
@@ -998,6 +1320,8 @@ class Retriever:
                         if isinstance(fd, str) and isinstance(fm, dict):
                             key = key_fn({'text': fd, 'metadata': fm})
                             candidate = ensure_candidate(key, fd, fm)
+                            if candidate_id and not candidate.get('source_id'):
+                                candidate['source_id'] = candidate_id
                             candidate['bm25_score'] = max(candidate.get('bm25_score', 0.0), bm25_scores_by_id.get(candidate_id, 0.0))
                             trace['candidate_count'] = trace.get('candidate_count', 0) + 1
             except Exception:
@@ -1007,7 +1331,8 @@ class Retriever:
             title_scores_by_id: dict[str, float] = {}
             for variant in query_variants:
                 try:
-                    top_pairs = self.bm25_titles.query(variant, top_k=expansion_limit)
+                    with timing_span(logger, "retrieval.bm25"):
+                        top_pairs = self.bm25_titles.query(variant, top_k=expansion_limit)
                 except Exception:
                     top_pairs = []
                 if not top_pairs:
@@ -1049,10 +1374,13 @@ class Retriever:
                                 fetched = collection.get(where={'parent_opinion_id': {'$eq': parent_id}})
                                 docs = fetched.get('documents', []) or []
                                 metas = fetched.get('metadatas', []) or []
-                                for fd, fm in zip(docs, metas):
+                                fetched_ids = fetched.get('ids', []) or [None] * max(len(docs), len(metas))
+                                for fetched_id, fd, fm in zip(fetched_ids, docs, metas):
                                     if isinstance(fd, str) and isinstance(fm, dict):
                                         key = key_fn({'text': fd, 'metadata': fm})
                                         candidate = ensure_candidate(key, fd, fm)
+                                        if fetched_id and not candidate.get('source_id'):
+                                            candidate['source_id'] = fetched_id
                                         candidate['title_score'] = max(candidate.get('title_score', 0.0), title_score)
                                         trace['candidate_count'] = trace.get('candidate_count', 0) + 1
                         except Exception:
@@ -1070,6 +1398,8 @@ class Retriever:
                                 if isinstance(fd, str) and isinstance(fm, dict):
                                     key = key_fn({'text': fd, 'metadata': fm})
                                     candidate = ensure_candidate(key, fd, fm)
+                                    if ref_id and not candidate.get('source_id'):
+                                        candidate['source_id'] = ref_id
                                     candidate['title_score'] = max(candidate.get('title_score', 0.0), ref_map.get(ref_id, 0.0))
                                     trace['candidate_count'] = trace.get('candidate_count', 0) + 1
                         except Exception:

@@ -16,6 +16,7 @@ class DummyIndexer:
 
 @pytest.fixture
 def retriever(monkeypatch):
+    monkeypatch.setattr('src.rag.retriever.hyde_prompt', lambda query: query)
     r = Retriever()
     # monkeypatch the indexer to use dummy
     r.indexer = MagicMock()
@@ -195,3 +196,70 @@ def test_expand_with_citation_graph_merges_neighbor_chunks(monkeypatch, retrieve
 
     assert trace['graph_expanded'] == 1
     assert any(item['metadata'].get('bluebook_cite') == 'B' for item in merged)
+
+
+def test_build_document_context_includes_surrounding_and_full_text(monkeypatch, retriever):
+    class ContextCollection:
+        def get(self, **kwargs):
+            where = kwargs.get('where')
+            if where == {'parent_opinion_id': {'$eq': 1}}:
+                return {
+                    'ids': ['case_1_0', 'case_1_1', 'case_1_2'],
+                    'documents': ['alpha text', 'beta text', 'gamma text'],
+                    'metadatas': [
+                        {'parent_opinion_id': 1, 'chunk_index': 0},
+                        {'parent_opinion_id': 1, 'chunk_index': 1},
+                        {'parent_opinion_id': 1, 'chunk_index': 2},
+                    ],
+                }
+            return {'ids': [], 'documents': [], 'metadatas': []}
+
+    retriever.indexer.cases = ContextCollection()
+    result = {
+        'text': 'beta text',
+        'metadata': {'parent_opinion_id': 1, 'chunk_index': 1},
+        'source_id': 'case_1_1',
+    }
+
+    context = retriever.build_document_context(result, 'cases', secondary_window=1, tertiary_char_limit=1000)
+
+    assert context['secondary_context'] == 'alpha text\n\ngamma text'
+    assert context['tertiary_context'] == 'alpha text\n\nbeta text\n\ngamma text'
+    assert context['primary_chunk_id'] == 'case_1_1'
+
+
+def test_hyde_variants_merge_duplicate_documents(monkeypatch):
+    r = Retriever()
+    r.indexer = MagicMock()
+
+    class DualQueryCollection:
+        def __init__(self):
+            self.calls = []
+
+        def query(self, **kwargs):
+            self.calls.append(kwargs)
+            return {
+                'documents': [['shared doc']],
+                'metadatas': [[{'bluebook_cite': 'A', 'parent_opinion_id': 1}]],
+                'distances': [[0.12]],
+            }
+
+    collection = DualQueryCollection()
+    r.indexer.cases = collection
+    r.indexer.statutes = collection
+    r.indexer.regs = collection
+    r.indexer.textbooks = collection
+    r.indexer.titles = None
+    r.bm25_cases = MagicMock(query=lambda q, top_k: [])
+    r.bm25_statutes = MagicMock(query=lambda q, top_k: [])
+    r.bm25_regs = MagicMock(query=lambda q, top_k: [])
+    r.bm25_textbooks = MagicMock(query=lambda q, top_k: [])
+    r.bm25_titles = None
+    monkeypatch.setattr(r, 'reranker', MagicMock(rerank=lambda q, r, top_k=None: [dict(x, rerank_score=1.0) for x in r]))
+    monkeypatch.setattr('src.rag.retriever.hyde_prompt', lambda query: 'hypothetical legal excerpt about the question')
+
+    res = r.retrieve_cases('what is the standard for injunctive relief?')
+
+    assert len(collection.calls) >= 2
+    assert len(res) == 1
+    assert res[0]['metadata'].get('bluebook_cite') == 'A'

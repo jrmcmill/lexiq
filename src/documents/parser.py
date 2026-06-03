@@ -5,6 +5,7 @@ import os
 import io
 from typing import List, Union
 from src.observability.logger import get_logger
+from src.data.chunking import context_aware_chunk_text
 
 logger = get_logger(__name__)
 
@@ -60,19 +61,7 @@ class DocumentParser:
         return text
 
     def _chunk_words(self, text, chunk_tokens=512, overlap=100):
-        words = text.split()
-        token_per_word = 0.75
-        chunk_words = int(chunk_tokens * token_per_word)
-        overlap_words = int(overlap * token_per_word)
-        chunks = []
-        i = 0
-        idx = 0
-        while i < len(words):
-            part = words[i:i+chunk_words]
-            chunks.append((idx, ' '.join(part)))
-            idx += 1
-            i += max(1, chunk_words-overlap_words)
-        return chunks
+        return context_aware_chunk_text(text, chunk_tokens=chunk_tokens, overlap=overlap)
 
     def _parse_pdf(self, path: str, filename: str) -> List[dict]:
         out = []

@@ -1,11 +1,16 @@
 import requests
 import json
 import re
+import time
 from src.agent.state import AgentState
 from src.observability.logger import get_logger
 from src.config import Config
 from src.agent import tools
 from src.agent.citation import extract_citations_from_text, format_bluebook_case, parse_citation, format_bluebook_statute, format_bluebook_regulation
+from src.agent.decomposer import decompose_query
+from src.agent.jurisdiction_detector import detect_jurisdiction
+from src.agent.attribution import AttributionScorer
+from src.observability.logger import timing_span
 
 logger = get_logger(__name__)
 
@@ -36,13 +41,28 @@ def _call_ollama(prompt: str) -> str:
     }
     try:
         # Use longer timeout for local LLM inference (up to 5 minutes)
+        # Include explicit think param for Qwen3 models to avoid inconsistent latency
+        payload["think"] = bool(getattr(Config, 'OLLAMA_THINKING_MODE', False))
         resp = requests.post(f"{OLLAMA}/api/generate", json=payload, timeout=300)
         resp.raise_for_status()
         data = resp.json()
-        return data.get('response', '')
+        raw = data.get('response', '')
+        # If thinking traces are returned under <think>...</think>, strip them from user-facing output
+        try:
+            if getattr(Config, 'OLLAMA_THINKING_MODE', False):
+                think_block = re.search(r"<think>(.*?)</think>", raw, flags=re.S)
+                if think_block:
+                    logger.debug("Ollama thinking trace: %s", think_block.group(1))
+                # remove all think blocks
+                cleaned = re.sub(r"<think>.*?</think>", "", raw, flags=re.S)
+            else:
+                cleaned = raw
+        except Exception:
+            cleaned = raw
+        return cleaned
     except requests.exceptions.Timeout:
         logger.error("Ollama request timed out. The model may still be loading.")
-        raise RuntimeError("Ollama request timed out (5 min). Make sure the model is loaded: ollama pull llama3.1:8b")
+        raise RuntimeError(f"Ollama request timed out (5 min). Make sure the model is loaded: ollama pull {MODEL}")
     except requests.exceptions.ConnectionError:
         logger.error("Could not connect to Ollama")
         raise RuntimeError("Could not connect to Ollama. Start it with: ollama serve")
@@ -195,12 +215,8 @@ def _strict_grounding_repair_for_citations(problem_citations: list[str], source_
         text = source_text_map.get(norm, '')
         blocks.append(f"CITATION: {cit}\nTEXT: {text}\n")
 
-    probe = {
-        'requested_citations': problem_citations,
-        'context_blocks': blocks,
-    }
     # Construct a concise JSON-returning prompt
-    prompt = f"""You were asked to ground your draft answer in the provided source TEXT blocks.\n\n"""
+    prompt = """You were asked to ground your draft answer in the provided source TEXT blocks.\n\n"""
     prompt += "MANDATORY CONTEXT (use ONLY these TEXT blocks, do not invent):\n\n"
     prompt += "\n\n".join(blocks)
     prompt += "\n\nTASK: For each `CITATION` above, produce a JSON object mapping the citation string to either:\n"
@@ -211,7 +227,8 @@ def _strict_grounding_repair_for_citations(problem_citations: list[str], source_
     prompt += "ORIGINAL DRAFT (for context):\n" + original_resp + "\n\n"
     prompt += "Add inline source references in the form [Source: <exact citation>] after each factual sentence.\n\n"
     try:
-        resp = _call_ollama(prompt)
+        with timing_span(logger, "generation.answer"):
+            resp = _call_ollama(prompt)
         j = json.loads(resp)
         return j if isinstance(j, dict) else {}
     except Exception:
@@ -254,6 +271,121 @@ def _filter_citations_against_sources(citations: list[str], allowed_refs: set[st
     return kept, removed
 
 
+def _sanitize_sources_used_block(text: str, allowed_refs: set[str]) -> tuple[str, list[str]]:
+    if not text or 'Sources used:' not in text:
+        return text, []
+
+    removed: list[str] = []
+    lines = text.splitlines()
+    result_lines: list[str] = []
+    in_sources = False
+    for line in lines:
+        if line.strip().lower().startswith('sources used:'):
+            in_sources = True
+            result_lines.append(line)
+            continue
+        if in_sources:
+            if not line.strip():
+                result_lines.append(line)
+                in_sources = False
+                continue
+            citations = extract_citations_from_text(line)
+            if citations:
+                cleaned_line = line
+                for citation in citations:
+                    if _normalize_reference(citation) not in allowed_refs:
+                        cleaned_line = cleaned_line.replace(citation, '[citation removed — not in retrieved sources]')
+                        removed.append(citation)
+                result_lines.append(cleaned_line)
+                continue
+        result_lines.append(line)
+
+    return '\n'.join(result_lines), removed
+
+
+def _build_irac_prompt(query: str, formatted_context: str, source_coverage: str, retrieval_warning_text: str, used_sources: list[dict], research_sub_questions: list[str] | None = None) -> str:
+    citations = []
+    for source in used_sources or []:
+        citation = source.get('citation')
+        if citation and citation not in citations:
+            citations.append(citation)
+
+    sub_question_block = ''
+    if research_sub_questions:
+        sub_question_block = 'Research sub-questions considered:\n' + '\n'.join([f'- {item}' for item in research_sub_questions]) + '\n\n'
+
+    sources_used_block = '\n'.join([f'- {citation}' for citation in citations]) if citations else '- No directly on-point authority was retrieved.'
+
+    authority_hierarchy = """
+AUTHORITY HIERARCHY (follow this when sources conflict):
+1. U.S. Constitution and SCOTUS opinions — binding on all courts.
+2. Statutes (U.S. Code) and regulations (CFR) — binding federal law; regulations are subordinate to statutes.
+3. Circuit Court of Appeals opinions — binding within that circuit only. Treat opinions from other circuits as persuasive only and say so explicitly.
+4. District Court opinions — persuasive only; never treat as binding precedent.
+5. Textbooks and secondary sources — background and interpretation only; not legal authority.
+
+When sources conflict, apply this hierarchy and explicitly note the conflict rather than silently preferring one source over another.
+"""
+
+    # IRAC system header with stronger hedging
+    header = (
+        "You are LexIQ, a legal research assistant. You must answer strictly in IRAC format and in English, regardless of the language of the question or sources. "
+        "You have no independent legal knowledge — every legal claim you make must be traceable to a source in the SOURCES block below."
+    )
+
+    # Rule section: include holding vs dicta guidance
+    rule_section = """
+Rule:
+- State the controlling legal rule(s).
+- Distinguish between a court's holding (what the court decided was necessary to resolve the case) and dicta (observations made in passing that were not necessary to the decision). Holdings are binding; dicta are persuasive at most. Label each rule statement as (holding) or (dicta) in parentheses after the citation.
+- Every rule statement must be followed immediately by a parenthetical citing the specific retrieved source using the exact case name or statute title from the SOURCES block.
+- No paraphrasing of citation strings and no invented citations.
+- If no retrieved source directly states the rule, explicitly say: "No directly on-point authority was retrieved."
+"""
+
+    # Application section with non-binding jurisdiction flag
+    application_section = """
+Application:
+- Apply the rule to the facts or question.
+- Reference sources by the same citation used in the Rule section.
+- Do not introduce any authority not cited in the Rule section.
+- If a cited case is from a circuit or jurisdiction that does not bind the relevant forum, note this explicitly: e.g., "(persuasive authority — 5th Cir., not binding in 9th Cir.)".
+- If the rule does not cleanly apply to the facts or question, say so explicitly rather than forcing an inference. Describe what additional facts or authority would be needed to resolve the gap.
+"""
+
+    # Cannot-answer standing instruction
+    fallback_answer = (
+        'MUST: If the retrieved sources are insufficient to answer the question with reasonable confidence, state that limitation directly and specifically, then continue with a clearly labeled best-effort answer based on general legal principles or background knowledge. '
+        'Separate any such best-effort reasoning from source-grounded claims, identify what type of authority is missing (e.g., "No on-point case law was retrieved for this circuit," or "The retrieved statute does not address this scenario"), and do not invent citations.'
+    )
+
+    return f"""{header}
+
+{authority_hierarchy}
+
+{f'RETRIEVAL WARNINGS:\n{retrieval_warning_text}\n' if retrieval_warning_text else ''}
+
+SOURCES (with relevance scores where available):
+{formatted_context}
+
+{source_coverage}
+
+QUESTION: {query}
+
+{sub_question_block}{rule_section}
+
+{application_section}
+
+Conclusion:
+- One to two sentences answering the question directly.
+
+Best-Effort Answer:
+- If the sources are thin or indirect, continue with a clearly labeled best-effort answer that is separate from the source-grounded conclusion.
+
+{fallback_answer}
+"""
+
+
 def route_query(state: AgentState) -> AgentState:
     prompt = (
         f"Given the legal query below, determine which knowledge sources are needed. "
@@ -263,7 +395,6 @@ def route_query(state: AgentState) -> AgentState:
     )
     try:
         # keep a copy of the original prompt text in case downstream repairs overwrite
-        initial_llm_prompt = prompt
         resp = _call_ollama(prompt)
         # try parse JSON
         j = json.loads(resp)
@@ -289,6 +420,39 @@ def retrieve_node(state: AgentState) -> AgentState:
     calls = state.get('tool_calls', [])
     retrieval_warnings = state.get('retrieval_warnings', []) or []
     retrieval_confidence = state.get('retrieval_confidence', {}) or {}
+    state['decomposition_fired'] = False
+    state['research_sub_questions'] = []
+    state['decomposition_latency_s'] = None
+
+    jurisdiction_hint = detect_jurisdiction(state.get('query', '')) if getattr(Config, 'ENABLE_JURISDICTION_DETECTION', False) else None
+    if jurisdiction_hint and jurisdiction_hint.confidence >= 0.6:
+        state['jurisdiction_hint'] = {
+            'level': jurisdiction_hint.level,
+            'circuit': jurisdiction_hint.circuit,
+            'state': jurisdiction_hint.state,
+            'confidence': jurisdiction_hint.confidence,
+        }
+    else:
+        state['jurisdiction_hint'] = {
+            'level': 'unknown',
+            'circuit': None,
+            'state': None,
+            'confidence': 0.0,
+        }
+
+    sub_questions = None
+    if getattr(Config, 'ENABLE_QUERY_DECOMPOSITION', False):
+        started = time.perf_counter()
+        sub_questions = decompose_query(state.get('query', ''))
+        state['decomposition_latency_s'] = round(time.perf_counter() - started, 3)
+        if sub_questions and len(sub_questions) > 1:
+            state['decomposition_fired'] = True
+            state['research_sub_questions'] = sub_questions
+            logger.info(
+                f"Query decomposition produced {len(sub_questions)} sub-questions in {state['decomposition_latency_s']:.3f}s"
+            )
+        else:
+            logger.info(f"Query decomposition did not split the query in {state['decomposition_latency_s']:.3f}s")
 
     def confidence_threshold(source_label: str) -> float:
         mapping = {
@@ -305,10 +469,10 @@ def retrieve_node(state: AgentState) -> AgentState:
             return payload.get('results', []), payload.get('trace', {})
         return payload or [], {}
 
-    def maybe_gate(label: str, query: str, fetch_fn, fetch_kwargs: dict):
+    def maybe_gate(label: str, query_text: str, fetch_fn, fetch_kwargs: dict):
         nonlocal retrieval_warnings, retrieval_confidence
         threshold = confidence_threshold(label)
-        initial_payload = fetch_fn(query, debug=True, aggressive=False, **fetch_kwargs)
+        initial_payload = fetch_fn(query_text, debug=True, aggressive=False, **fetch_kwargs)
         initial_results, initial_trace = unpack_results(initial_payload)
         initial_avg = float(initial_trace.get('average_score') or 0.0)
         best_results = initial_results
@@ -316,7 +480,7 @@ def retrieve_node(state: AgentState) -> AgentState:
         best_avg = initial_avg
 
         if initial_avg < threshold and Config.RETRIEVAL_CONFIDENCE_REWRITE_ENABLED:
-            retry_payload = fetch_fn(query, debug=True, aggressive=True, **fetch_kwargs)
+            retry_payload = fetch_fn(query_text, debug=True, aggressive=True, **fetch_kwargs)
             retry_results, retry_trace = unpack_results(retry_payload)
             retry_avg = float(retry_trace.get('average_score') or 0.0)
             if retry_results and (retry_avg > best_avg or retry_avg >= threshold):
@@ -341,36 +505,114 @@ def retrieve_node(state: AgentState) -> AgentState:
         }
         return best_results
 
-    try:
+    def retrieve_for_query(query_text: str):
+        retrieved = {
+            'retrieved_cases': [],
+            'retrieved_statutes': [],
+            'retrieved_regs': [],
+            'retrieved_textbooks': [],
+            'retrieved_session': [],
+        }
+
         if 'case_law' in calls:
-            state['retrieved_cases'] = maybe_gate(
-                'case_law',
-                state['query'],
-                tools.case_law_search,
-                {'court_filter': state.get('court_filter'), 'date_after': state.get('date_after'), 'date_before': state.get('date_before')},
-            )
-    except Exception as e:
-        logger.error(str(e))
-    try:
+            try:
+                retrieved['retrieved_cases'] = maybe_gate(
+                    'case_law',
+                    query_text,
+                    tools.case_law_search,
+                    {'court_filter': state.get('court_filter'), 'date_after': state.get('date_after'), 'date_before': state.get('date_before')},
+                )
+            except Exception as e:
+                logger.error(str(e))
         if 'statute' in calls:
-            state['retrieved_statutes'] = maybe_gate('statute', state['query'], tools.statute_search, {})
-    except Exception as e:
-        logger.error(str(e))
-    try:
+            try:
+                retrieved['retrieved_statutes'] = maybe_gate('statute', query_text, tools.statute_search, {})
+            except Exception as e:
+                logger.error(str(e))
         if 'regulation' in calls:
-            state['retrieved_regs'] = maybe_gate('regulation', state['query'], tools.regulation_search, {})
-    except Exception as e:
-        logger.error(str(e))
-    try:
+            try:
+                retrieved['retrieved_regs'] = maybe_gate('regulation', query_text, tools.regulation_search, {})
+            except Exception as e:
+                logger.error(str(e))
         if 'textbook' in calls:
-            state['retrieved_textbooks'] = maybe_gate('textbook', state['query'], tools.textbook_search, {})
-    except Exception as e:
-        logger.error(str(e))
-    try:
+            try:
+                retrieved['retrieved_textbooks'] = maybe_gate('textbook', query_text, tools.textbook_search, {})
+            except Exception as e:
+                logger.error(str(e))
         if 'session' in calls and state.get('session_id'):
-            state['retrieved_session'] = tools.session_document_search(state['query'], state['session_id'])
-    except Exception as e:
-        logger.error(str(e))
+            try:
+                retrieved['retrieved_session'] = tools.session_document_search(query_text, state['session_id'])
+            except Exception as e:
+                logger.error(str(e))
+        return retrieved
+
+    query_texts = [state.get('query', '')]
+    if state.get('decomposition_fired') and state.get('research_sub_questions'):
+        query_texts = list(state['research_sub_questions'])
+
+    merged = {
+        'retrieved_cases': [],
+        'retrieved_statutes': [],
+        'retrieved_regs': [],
+        'retrieved_textbooks': [],
+        'retrieved_session': [],
+    }
+
+    for query_text in query_texts:
+        partial = retrieve_for_query(query_text)
+        for key in merged:
+            merged[key].extend(partial.get(key, []))
+
+    state['retrieved_cases'] = _dedupe_retrieved_chunks(merged['retrieved_cases'])
+    state['retrieved_statutes'] = _dedupe_retrieved_chunks(merged['retrieved_statutes'])
+    state['retrieved_regs'] = _dedupe_retrieved_chunks(merged['retrieved_regs'])
+    state['retrieved_textbooks'] = _dedupe_retrieved_chunks(merged['retrieved_textbooks'])
+    state['retrieved_session'] = _dedupe_retrieved_chunks(merged['retrieved_session'])
+
+    family_to_state_key = {
+        'case_law': 'retrieved_cases',
+        'statute': 'retrieved_statutes',
+        'regulation': 'retrieved_regs',
+        'textbook': 'retrieved_textbooks',
+        'session': 'retrieved_session',
+    }
+
+    family_order = ['case_law', 'statute', 'regulation', 'textbook', 'session']
+    family_confidence = {}
+    for family in family_order:
+        conf = retrieval_confidence.get(family, {}) or {}
+        try:
+            avg = float(conf.get('average_score') or 0.0)
+        except Exception:
+            avg = 0.0
+        try:
+            threshold = float(conf.get('threshold') or confidence_threshold(family))
+        except Exception:
+            threshold = confidence_threshold(family)
+        family_confidence[family] = {
+            'average_score': avg,
+            'threshold': threshold,
+            'result_count': int(conf.get('result_count') or len(state.get(family_to_state_key[family], []) or [])),
+        }
+
+    confident_families = [family for family, info in family_confidence.items() if info['result_count'] and info['average_score'] >= info['threshold']]
+    if confident_families:
+        for family, state_key in family_to_state_key.items():
+            if family not in confident_families and state.get(state_key):
+                logger.info(
+                    f"Dropping low-confidence {family.replace('_', ' ')} family from prompt assembly: average relevance {family_confidence[family]['average_score']:.2f} below threshold {family_confidence[family]['threshold']:.2f}"
+                )
+                state[state_key] = []
+    else:
+        # If everything is low-confidence, keep only the strongest family instead of
+        # mixing several weak families into the prompt.
+        best_family = max(family_order, key=lambda family: family_confidence.get(family, {}).get('average_score', 0.0))
+        for family, state_key in family_to_state_key.items():
+            if family != best_family and state.get(state_key):
+                state[state_key] = []
+        logger.info(
+            f"All retrieval families were low-confidence; retaining only {best_family.replace('_', ' ')} as the strongest available family"
+        )
 
     state['retrieval_warnings'] = retrieval_warnings
     state['retrieval_confidence'] = retrieval_confidence
@@ -491,10 +733,18 @@ def generate_answer(state: AgentState) -> AgentState:
             return []
 
         def is_topically_relevant(r: dict) -> bool:
-            if label == 'CASE':
-                return True
+            # General blended relevance filter (no rigid domain rules).
+            # Combine multiple signals into a single score and compare to
+            # a configurable threshold. Signals used:
+            # - reranker/semantic relevance (`score` or inverted `distance`)
+            # - query-term overlap fraction
+            # - optional BM25/text score (`bm25_score`) if available
+            # - optional authority signal from metadata (court rank / authority_score)
             if not query_terms:
+                # no query terms to compare against; be permissive
+                r['_combined_relevance'] = relevance_of(r)
                 return True
+
             meta = r.get('metadata', {}) if isinstance(r, dict) else {}
             text = (r.get('text') or '') if isinstance(r, dict) else ''
             combined = ' '.join([
@@ -509,25 +759,62 @@ def generate_answer(state: AgentState) -> AgentState:
                 str(meta.get('chapter', '')),
                 str(meta.get('source_filename', '')),
             ]).lower()
-            hits = sum(1 for term in query_terms if term in combined)
-            # keep if at least one query term overlaps, or if high relevance score exists
-            if hits >= 1:
-                return True
-            try:
-                rel = relevance_of(r)
-                return rel >= 0.65
-            except Exception:
-                return False
 
-        # compute relevance for each result
+            # semantic/relevance signal
+            sem = relevance_of(r)
+
+            # overlap fraction signal (0..1)
+            hits = sum(1 for term in query_terms if term in combined)
+            overlap = hits / max(1, len(query_terms))
+
+            # optional bm25/text score
+            try:
+                bm25 = float(r.get('bm25_score') or 0.0)
+            except Exception:
+                bm25 = 0.0
+
+            # optional authority signal (higher for settled/controlling courts)
+            try:
+                authority = float(meta.get('authority_score') or meta.get('court_rank') or 0.0)
+            except Exception:
+                authority = 0.0
+
+            # weights chosen to favor semantic score but incorporate topical overlap
+            w_sem, w_ovr, w_bm25, w_auth = 0.6, 0.25, 0.1, 0.05
+            combined_score = (w_sem * sem) + (w_ovr * overlap) + (w_bm25 * bm25) + (w_auth * authority)
+            # store for later sorting/logging
+            r['_combined_relevance'] = combined_score
+
+            # Determine threshold from Config for this family; fall back to default
+            family_map = {
+                'CASE': getattr(Config, 'RETRIEVAL_CONFIDENCE_THRESHOLD_CASES', getattr(Config, 'RETRIEVAL_CONFIDENCE_THRESHOLD_DEFAULT', 0.3)),
+                'STATUTE': getattr(Config, 'RETRIEVAL_CONFIDENCE_THRESHOLD_STATUTES', getattr(Config, 'RETRIEVAL_CONFIDENCE_THRESHOLD_DEFAULT', 0.3)),
+                'REGULATION': getattr(Config, 'RETRIEVAL_CONFIDENCE_THRESHOLD_REGULATIONS', getattr(Config, 'RETRIEVAL_CONFIDENCE_THRESHOLD_DEFAULT', 0.3)),
+                'TEXTBOOK': getattr(Config, 'RETRIEVAL_CONFIDENCE_THRESHOLD_DEFAULT', 0.3),
+                'SESSION': getattr(Config, 'RETRIEVAL_CONFIDENCE_THRESHOLD_SESSION', getattr(Config, 'RETRIEVAL_CONFIDENCE_THRESHOLD_DEFAULT', 0.3)),
+            }
+            threshold = float(family_map.get(label, getattr(Config, 'RETRIEVAL_CONFIDENCE_THRESHOLD_DEFAULT', 0.3)))
+
+            # Be slightly permissive for cases when semantic relevance is high
+            if sem >= max(0.7, threshold):
+                return True
+
+            return combined_score >= threshold
+
+        # compute blended relevance for each result and annotate
         annotated = []
         for r in results:
             if not isinstance(r, dict):
                 continue
             if not is_topically_relevant(r):
                 continue
-            rel = relevance_of(r)
-            annotated.append((rel, r))
+            combined = r.get('_combined_relevance') if isinstance(r, dict) else None
+            if combined is None:
+                try:
+                    combined = relevance_of(r)
+                except Exception:
+                    combined = 0.0
+            annotated.append((combined, r))
         # sort by relevance desc
         annotated.sort(key=lambda x: x[0], reverse=True)
         # limit by per-tool budget (favor cases, but do not artificially cap statutes/regulations lower)
@@ -715,32 +1002,23 @@ Return only the JSON array, nothing else."""
                         extra_lines.append(page_label)
                 extra_text = "\n".join(extra_lines) + ("\n" if extra_lines else "")
                 block = f"SOURCE: {source_type}\nCITATION: {cite}\n{authority_line}\n{authority_notes_line}{weight_str}{court_line}{date_line}{extra_text}TEXT: {text}{score_str}\n"
-                # Attempt to fetch the full parent document as backup context when available
+                # Attach surrounding and full-document context when the retriever can reconstruct it.
                 try:
-                    full_text = None
-                    if source_type == 'Case Law':
-                        parent_id = meta.get('parent_opinion_id')
-                        if parent_id:
-                            try:
-                                coll = tools.retriever.indexer.cases
-                                payload = coll.get()
-                                docs = payload.get('documents', []) or []
-                                metas = payload.get('metadatas', []) or []
-                                ids = payload.get('ids', []) or []
-                                parts = []
-                                for d, m in zip(docs, metas):
-                                    if isinstance(m, dict) and m.get('parent_opinion_id') == parent_id:
-                                        parts.append(d)
-                                if parts:
-                                    full_text = '\n\n'.join(parts)
-                            except Exception:
-                                full_text = None
-                    if full_text:
-                        # cap full text length to avoid excessively large prompts
-                        max_chars = getattr(Config, 'MAX_FULL_TEXT_CHARS', 20000)
-                        if len(full_text) > max_chars:
-                            full_text = full_text[:max_chars] + '\n...'
-                        block = block.rstrip() + f"\nFULL_TEXT: {full_text}\n"
+                    source_kind = (
+                        'cases' if source_type == 'Case Law' else
+                        'statutes' if source_type == 'U.S. Code' else
+                        'regs' if source_type == 'Regulation' else
+                        'textbooks' if source_type == 'Textbook' else
+                        ''
+                    )
+                    if source_kind and getattr(tools, 'retriever', None):
+                        context = tools.retriever.build_document_context(r, source_kind)
+                        secondary_context = (context or {}).get('secondary_context', '')
+                        tertiary_context = (context or {}).get('tertiary_context', '')
+                        if secondary_context:
+                            block = block.rstrip() + f"\nSECONDARY_CONTEXT: {secondary_context}\n"
+                        if tertiary_context:
+                            block = block.rstrip() + f"\nFULL_TEXT: {tertiary_context}\n"
                 except Exception:
                     pass
                 if source_type == 'Case Law':
@@ -753,6 +1031,9 @@ Return only the JSON array, nothing else."""
                     'source_id': r.get('source_id') or meta.get('source_id') or meta.get('chunk_id') or meta.get('id'),
                     'score': score,
                     'distance': r.get('distance'),
+                    'treatment': r.get('treatment') or r.get('treatment_tag') or meta.get('treatment'),
+                    'treatment_tag': r.get('treatment_tag') or '',
+                    'older_authority_tag': r.get('older_authority_tag') or '',
                 })
                 total_results += 1
             except Exception as e:
@@ -769,12 +1050,9 @@ Return only the JSON array, nothing else."""
     if total_results < min_sources:
         warning = f"⚠️ INSUFFICIENT SOURCES: Only {total_results} source(s) found (minimum required: {min_sources}). Answer may be incomplete."
         if not case_parts and not other_parts:
-            state['final_answer'] = f"I cannot provide a reliable answer because no relevant sources were found in the knowledge base. Please try rephrasing your question or consulting other legal resources.\n\n{warning}"
-            state['citations'] = []
-            state['used_sources'] = used_sources
-            logger.warning(f"No sources retrieved for query: {state['query']}")
-            return state
-        logger.warning(f"Only {total_results} source(s) found for query: {state['query']}")
+            logger.warning(f"No prompt-ready sources assembled for query: {state['query']}; continuing with best-effort generation")
+        else:
+            logger.warning(f"Only {total_results} source(s) found for query: {state['query']}")
     
     case_context = "\n\n".join(case_parts)
     other_context = "\n\n".join(other_parts)
@@ -800,10 +1078,12 @@ Return only the JSON array, nothing else."""
             return score_sum
         return float(bucket.get('count') or 0.0)
 
-    def _query_suggests_cases(query: str) -> bool:
+    def _query_requests_multiple_cases(query: str) -> bool:
         text = (query or '').lower()
         return any(token in text for token in [
-            'case', 'cases', 'court', 'v.', 'versus', 'supreme court', 'appeal', 'opinion', 'ruling',
+            'compare', 'comparison', 'contrast', 'differences', 'similarities',
+            'multiple cases', 'several cases', 'case examples', 'case law examples',
+            'precedents', 'how have courts ruled', 'what have courts held',
         ])
 
     family_stats = _source_family_stats(used_sources)
@@ -818,16 +1098,17 @@ Return only the JSON array, nothing else."""
     case_weight = _family_weight(case_bucket)
     case_weight_share = case_weight / total_family_weight if total_family_weight else 0.0
     primary_weight_share = (ranked_families[0][1] / total_family_weight) if ranked_families else 0.0
-    case_required = bool(case_bucket.get('count')) and (
-        primary_family == 'Case Law' or case_weight_share >= 0.30 or _query_suggests_cases(state.get('query', ''))
-    )
+    case_required = bool(case_bucket.get('count')) and primary_family == 'Case Law' and case_weight_share >= 0.40
+    multi_case_request = case_required and _query_requests_multiple_cases(state.get('query', ''))
 
     source_strategy_lines = [
         "SOURCE STRATEGY:",
         f"- Primary evidence family: {primary_family} ({primary_weight_share:.2f} of the available source weight)",
         f"- Case Law required: {'yes' if case_required else 'no'}",
+        f"- Multiple-case discussion required: {'yes' if multi_case_request else 'no'}",
         "- Treat the primary family as the backbone of the answer and use other families only when they materially change the rule or outcome.",
         "- Do not force every family into every answer; omit a family if it is only tangential.",
+        "- If the question is about a single case or a single controlling issue, focus on the best-matching case instead of padding with unrelated case examples.",
         "- Do not substitute statutes or regulations for case reasoning when the provided cases directly answer the question.",
         "- Treat higher authority sources as stronger legal support than lower authority or incomplete sources when two sources address the same point.",
     ]
@@ -874,6 +1155,61 @@ Return only the JSON array, nothing else."""
         f"OTHER SOURCES:\n{other_context}" if other_context else "",
     ]).strip()
 
+    def _extract_block_citation(block: str) -> str:
+        try:
+            for line in (block or '').splitlines():
+                if line.startswith('CITATION:'):
+                    return line.replace('CITATION:', '').strip()
+        except Exception:
+            pass
+        return ''
+
+    def _extract_block_excerpt(block: str, max_chars: int = 220) -> str:
+        try:
+            lines = (block or '').splitlines()
+            text_line = next((line for line in lines if line.startswith('TEXT:')), '')
+            text = text_line.replace('TEXT:', '').strip() if text_line else ''
+            if len(text) > max_chars:
+                return text[:max_chars].rstrip() + '...'
+            return text
+        except Exception:
+            return ''
+
+    def _build_priority_snapshot(entries: list[dict], heading: str, limit: int = 2) -> str:
+        top_entries = entries[:max(0, limit)]
+        if not top_entries:
+            return ''
+        lines = [heading]
+        for entry in top_entries:
+            citation = entry.get('citation') or 'Unknown source'
+            family = entry.get('family') or 'Source'
+            score = entry.get('score')
+            score_line = f" [{score:.2f}]" if isinstance(score, (int, float)) else ''
+            excerpt = _extract_block_excerpt(entry.get('block', ''))
+            lines.append(f"- {family}: {citation}{score_line}")
+            if excerpt:
+                lines.append(f"  EXCERPT: {excerpt}")
+        return "\n".join(lines)
+
+    source_entries = []
+    combined_blocks = case_parts + other_parts
+    for source, block in zip(used_sources, combined_blocks):
+        source_entries.append({
+            'family': source.get('type', 'Source'),
+            'citation': source.get('citation') or _extract_block_citation(block),
+            'score': source.get('score') or 0.0,
+            'block': block,
+        })
+
+    source_entries.sort(key=lambda item: float(item.get('score') or 0.0), reverse=True)
+    priority_snapshot = _build_priority_snapshot(source_entries, 'PRIORITY SOURCES (read first):', limit=2)
+    priority_snapshot_tail = _build_priority_snapshot(source_entries, 'PRIORITY SOURCES (recheck at end):', limit=2)
+    middle_source_blocks = [entry.get('block', '') for entry in source_entries[2:]]
+    middle_sources_context = "\n\n".join([block for block in middle_source_blocks if block])
+    ordered_formatted_context = "\n\n".join([
+        part for part in [priority_snapshot, middle_sources_context, priority_snapshot_tail] if part
+    ]).strip() or formatted_context
+
     retrieval_warning_text = "\n".join(state.get('retrieval_warnings', []) or [])
     
     # Compute a dynamic minimum-word target based on provided context size
@@ -890,18 +1226,26 @@ Return only the JSON array, nothing else."""
     except Exception:
         dynamic_min_words = getattr(Config, 'MIN_OUTPUT_WORDS', 200)
 
+    # If retrieval raised warnings (low confidence) or very few sources exist,
+    # avoid forcing a large minimum answer length which tends to cause repetition.
+    if retrieval_warning_text or total_results <= max(1, getattr(Config, 'MIN_RETRIEVED_RESULTS', 1)):
+        dynamic_min_words = getattr(Config, 'MIN_OUTPUT_WORDS', 200)
+
     # Aggressive grounding rules: require explicit grounding in the provided SOURCES
     must_lines = [
-        "MUST: Base your entire answer on the sources shown in the SOURCES block. Do not invent facts, citations, or authorities not present in those sources.",
+        "MUST: Base your answer on the sources shown in the SOURCES block. Do not invent facts, citations, or authorities not present in those sources.",
         "MUST: When a retrieved source is relevant, incorporate it into the answer rather than skipping it, but avoid repeating the same point in multiple sections.",
         "MUST: After any factual sentence that relies on a source, include an inline reference in the exact form [Source: <exact citation or source ID from the source block>].",
         "MUST: Do not use abbreviated or altered citation text; use the citation or source ID exactly as it appears in the SOURCES block.",
-        "MUST: If the provided sources are insufficient to fully answer the question, explicitly state what is missing and which specific sources would be needed.",
+        "MUST: If the provided sources are insufficient to fully answer the question, state that limitation directly and then continue with a clearly labeled best-effort answer based on general legal principles or background knowledge. Separate source-grounded claims from tentative synthesis, and do not invent citations.",
     ]
 
     # Conditionally require case discussion when classifier asked for case law
     if include_cases:
-        must_lines.append(f"MUST: Because case law is relevant, explicitly discuss at least {Config.MIN_CASES_TO_MENTION} distinct cases from the CASE SOURCES (or all available cases if fewer) and summarize each using text from its TEXT block or the FULL_TEXT backup when provided.")
+        if multi_case_request:
+            must_lines.append(f"MUST: Because the query asks for multiple cases or comparisons, explicitly discuss at least {Config.MIN_CASES_TO_MENTION} distinct cases from the CASE SOURCES (or all available cases if fewer) and summarize each using text from its TEXT block or the FULL_TEXT backup when provided.")
+        else:
+            must_lines.append("MUST: Because case law is relevant, focus on the single best-matching controlling case unless the query explicitly asks for comparisons or multiple examples.")
 
     # Conditionally include statutory/regulatory interaction guidance only if statutes or regulations were requested
     if include_statutes or include_regulations:
@@ -910,23 +1254,31 @@ Return only the JSON array, nothing else."""
     if include_textbooks:
         must_lines.append("MUST: Treat textbook sources as secondary explanatory material; use them for background and framing, but do not let them override controlling case law, statutes, or regulations.")
 
+    if include_cases and (include_statutes or include_regulations):
+        must_lines.append("MUST: When both a statute or regulation and case law address the same point, the statute or regulation controls unless the case law is interpreting that specific statute or regulation — in which case treat the case's interpretation as authoritative. Flag any apparent conflict between statutory text and case interpretation rather than resolving it silently.")
+
     # System prompt with grounding but softer tone
     # Conditionally include section guidance based on the intent classifier results
     instruction_lines = [
-        "- Provide a clear, conversational answer based on the sources above. If you must interpret, mark those sentences as interpretation.",
-        f"- Try to produce an answer of at least {dynamic_min_words} words (approx.) when the sources provide enough material; if not, explain the limitation and expand on direct text from sources.",
+        "- Provide a clear, conversational answer based on the sources above. If you must interpret or synthesize beyond them, mark those sentences as tentative synthesis.",
+        f"- Produce an answer of at least {dynamic_min_words} words (approx.) when the sources provide enough material; if not, explain the limitation and continue with a labeled best-effort answer based on general legal principles.",
         "- Use section headings only when they genuinely help the answer; avoid repeating the same heading or forcing a template structure.",
         "- If a section has little or no relevant content, omit it rather than adding filler.",
         "- When multiple distinct retrieved sources are relevant, cover each one concisely instead of centering the answer on a single example.",
         "- Use the strongest relevant sources first, but include other relevant sources when they materially add detail or show a common legal component.",
         "- Where possible, add inline references in the form `[Source: <exact citation or source ID from the source block>]` after claims that rely on a source.",
         "- Use only source IDs/citations present in the SOURCES block above; do not invent new references.",
+        "- If the relevant forum is different from the cited case's jurisdiction, note whether the authority is binding or persuasive and say so explicitly.",
+        "- If the sources are sparse or indirect, add a clearly labeled `Best-Effort Answer:` section that separates tentative synthesis from sourced claims.",
         "- Be factual and neutral; do not provide legal advice.",
     ]
 
     # Conditionally require case discussion when classifier asked for case law
     if include_cases:
-        instruction_lines.insert(2, f"- When Case Law is actually needed for the query, discuss at least {Config.MIN_CASES_TO_MENTION} distinct cases by name (or all cases if fewer are available), summarizing key points from their provided TEXT or FULL_TEXT backup blocks.")
+        if multi_case_request:
+            instruction_lines.insert(2, f"- When the user asks for comparisons or multiple cases, discuss at least {Config.MIN_CASES_TO_MENTION} distinct cases by name (or all cases if fewer are available), summarizing key points from their provided TEXT or FULL_TEXT backup blocks.")
+        else:
+            instruction_lines.insert(2, "- If one controlling case directly answers the question, do not pad the answer with unrelated case names; use additional cases only if they materially change the legal conclusion.")
 
     # Conditionally include statutory/regulatory interaction guidance only if statutes or regulations were requested
     if include_statutes or include_regulations:
@@ -948,28 +1300,54 @@ Return only the JSON array, nothing else."""
             source_coverage_lines.append(f"- {family}: {cites}")
     source_coverage = "\n".join(source_coverage_lines)
 
-    prompt = f"""You are LexIQ, an expert legal research assistant. Aim to ground your response in the provided sources.
+    research_sub_questions = state.get('research_sub_questions') or []
+    if Config.ENABLE_IRAC_FORMAT:
+        prompt = _build_irac_prompt(
+            query=state['query'],
+            formatted_context=ordered_formatted_context,
+            source_coverage=source_coverage,
+            retrieval_warning_text=retrieval_warning_text,
+            used_sources=used_sources,
+            research_sub_questions=research_sub_questions,
+        )
+    else:
+        # Default prompt with stronger hedging and authority hierarchy
+        authority_hierarchy = """
+AUTHORITY HIERARCHY (follow this when sources conflict):
+1. U.S. Constitution and SCOTUS opinions — binding on all courts.
+2. Statutes (U.S. Code) and regulations (CFR) — binding federal law; regulations are subordinate to statutes.
+3. Circuit Court of Appeals opinions — binding within that circuit only. Treat opinions from other circuits as persuasive only and say so explicitly.
+4. District Court opinions — persuasive only; never treat as binding precedent.
+5. Textbooks and secondary sources — background and interpretation only; not legal authority.
 
-Guidance:
-- Prefer using only the provided sources below when answering the question.
-- If the sources do not fully answer the question, say so and explain which information is missing or uncertain.
-- Avoid making broad inferences beyond what the sources clearly show; where you do infer, label it as interpretation.
-- Where relevant, cite sources in Bluebook format or inline references to the citations shown in the SOURCES block.
-- Treat higher relevance scores as stronger evidence and note when evidence appears weak or sparse.
-- Treat higher authority sources as stronger legal support than lower authority sources when they address the same point.
-- State any important limitations of the available sources.
-- If CASE SOURCES are present, discuss the most relevant cases first but avoid overemphasizing a single case unless it plainly controls the outcome.
-- When multiple CASE SOURCES are available and clearly relevant, compare their key similarities or differences.
-- Use the SOURCE STRATEGY block as the main guidance for which families to prioritize, but do not feel bound to force every family into every answer.
+When sources conflict, apply this hierarchy and explicitly note the conflict rather than silently preferring one source over another.
+"""
+
+        # Strengthen default prompt header and instruction language
+        header = (
+            "You are LexIQ, an expert legal research assistant. Ground your response entirely in the provided sources and answer in English, regardless of the language of the question or sources. "
+            "You have no independent legal knowledge beyond what appears in the SOURCES block below."
+        )
+
+        # Update instruction wording
+        # Replace "Prefer using only the provided sources" -> "Use only the provided sources"
+        # Replace "Try to produce an answer of at least {dynamic_min_words} words" -> "Produce an answer of at least {dynamic_min_words} words"
+        # Add non-binding jurisdiction flag instruction into instruction_lines
+        instruction_lines.append("- If a cited case is from a circuit or jurisdiction that does not bind the relevant forum, note this explicitly: e.g., \"(persuasive authority — 5th Cir., not binding in 9th Cir.)\".")
+        instruction_lines.append("- Answer in English even if the query or retrieved evidence is written in another language.")
+
+        prompt = f"""{header}
+
+{authority_hierarchy}
+
+{f'RETRIEVAL WARNINGS:\n{retrieval_warning_text}\n' if retrieval_warning_text else ''}
 
 SOURCES (with relevance scores where available):
-{formatted_context}
+{ordered_formatted_context}
 
 {source_coverage}
 
 QUESTION: {state['query']}
-
-{f'RETRIEVAL WARNINGS:\n{retrieval_warning_text}\n' if retrieval_warning_text else ''}
 
 Instructions:
 {"\n".join(must_lines + instruction_lines)}
@@ -1005,6 +1383,7 @@ Instructions:
             if nm:
                 case_names.append(nm)
         case_markers = [m for m in (case_cites + case_names) if m]
+        required_case_markers = case_markers[:max(1, min(len(case_markers), getattr(Config, 'MIN_CASES_TO_MENTION', 2) if multi_case_request else 1))]
 
         def contains_negative_case_claim(text: str) -> bool:
             low = (text or '').lower()
@@ -1038,7 +1417,7 @@ Instructions:
         need_repair = (
             case_required
             and (
-                not mentions_any_marker(resp, case_markers)
+                not mentions_any_marker(resp, required_case_markers)
                 or has_disallowed_citation(resp)
             )
         )
@@ -1049,13 +1428,13 @@ Instructions:
             # Force a stricter repair that must explicitly mention case citations when case law is the primary evidence family.
             to_mention = []
             try:
-                markers = case_cites or case_names
-                required_mentions = max(1, min(len(markers), getattr(Config, 'MIN_CASES_TO_MENTION', 2)))
+                markers = required_case_markers or case_cites or case_names
+                required_mentions = max(1, min(len(markers), getattr(Config, 'MIN_CASES_TO_MENTION', 2) if multi_case_request else 1))
                 for m in markers[:required_mentions]:
                     if m:
                         to_mention.append(m)
             except Exception:
-                to_mention = case_cites or case_names
+                to_mention = required_case_markers or case_cites or case_names
 
             must_mention_list = '\n'.join([f"- {m}" for m in to_mention]) if to_mention else ''
             # Use the dynamically computed target for repair as well
@@ -1087,7 +1466,8 @@ If Case Law is not required, do not force case discussion into the rewrite; focu
 
 Return only the revised answer (no commentary)."""
 
-            resp = _call_ollama(repair_prompt)
+            with timing_span(logger, "generation.repair"):
+                resp = _call_ollama(repair_prompt)
             need_repair = (
                 not mentions_any_marker(resp, to_mention)
                 or has_disallowed_citation(resp)
@@ -1158,27 +1538,87 @@ Return only the revised answer (no commentary)."""
     try:
         allowed_refs = _allowed_source_references(used_sources)
         resp, removed_inline = _sanitize_inline_source_references(resp, allowed_refs)
+        resp, removed_source_block = _sanitize_sources_used_block(resp, allowed_refs)
         extracted_citations = extract_citations_from_text(resp)
         filtered_citations, removed_citations = _filter_citations_against_sources(extracted_citations, allowed_refs)
+        # collapse repeated paragraphs: simple heuristic to remove exact duplicate
+        # paragraph blocks that often appear when the LLM pads an answer.
+        paragraphs = [p.strip() for p in resp.split('\n\n') if p.strip()]
+        deduped_paras = []
+        seen_paras = set()
+        for p in paragraphs:
+            if p in seen_paras:
+                continue
+            seen_paras.add(p)
+            deduped_paras.append(p)
+        resp = '\n\n'.join(deduped_paras)
 
         for removed_citation in removed_citations:
             resp = resp.replace(removed_citation, '')
         resp = re.sub(r"[ \t]{2,}", " ", resp)
         resp = re.sub(r"\n{3,}", "\n\n", resp).strip()
 
-        if removed_inline or removed_citations:
+        if removed_inline or removed_source_block or removed_citations:
             logger.warning(
                 "Removed unsupported citation(s) from generated answer: "
-                f"inline={removed_inline}, citations={removed_citations}"
+                f"inline={removed_inline}, sources_block={removed_source_block}, citations={removed_citations}"
             )
             state['citation_validation_warning'] = {
                 'removed_inline_sources': removed_inline,
+                'removed_source_block_citations': removed_source_block,
                 'removed_citations': removed_citations,
             }
 
         state['citations'] = filtered_citations
     except Exception as e:
         logger.error(f"Error validating citations against retrieved sources: {e}")
+
+    if getattr(Config, 'ENABLE_ATTRIBUTION_SCORING', False):
+        try:
+            source_text_map = _build_source_text_map(case_parts, other_parts)
+            if source_text_map:
+                source_citations = list(source_text_map.keys())
+                source_texts = [source_text_map[citation] for citation in source_citations]
+                scorer = AttributionScorer(
+                    tools.retriever.embedder,
+                    threshold_low=getattr(Config, 'ATTRIBUTION_THRESHOLD_LOW', 0.35),
+                    threshold_high=getattr(Config, 'ATTRIBUTION_THRESHOLD_HIGH', 0.60),
+                )
+                with timing_span(logger, "attribution.scoring"):
+                    source_embeddings = tools.retriever.embedder.embed(source_texts)
+                    sentence_scores = scorer.score(resp, source_embeddings)
+                scored_sentences = []
+                grounded = 0
+                partial = 0
+                for item in sentence_scores:
+                    try:
+                        best_source = item.best_source_id
+                        if best_source.isdigit():
+                            index = int(best_source)
+                            if 0 <= index < len(source_citations):
+                                best_source = source_citations[index]
+                        scored_sentences.append({
+                            'sentence': item.sentence,
+                            'score': item.score,
+                            'best_source_id': best_source,
+                            'label': item.label,
+                        })
+                        logger.debug(f"Attribution score: {item.label} {item.score:.3f} -> {best_source}: {item.sentence}")
+                        if item.label == 'grounded':
+                            grounded += 1
+                        elif item.label == 'partial':
+                            partial += 1
+                    except Exception:
+                        continue
+                total_sentences = len(scored_sentences)
+                if total_sentences:
+                    grounding_pct = ((grounded + 0.5 * partial) / total_sentences) * 100.0
+                else:
+                    grounding_pct = 0.0
+                state['answer_attribution'] = scored_sentences
+                state['answer_grounding_percentage'] = round(grounding_pct, 2)
+        except Exception:
+            pass
 
     # Ensure we mark that grounding repair was at least attempted/detected if the final
     # response contains inline source attributions and no earlier marker was set.

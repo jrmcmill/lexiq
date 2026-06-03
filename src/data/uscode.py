@@ -8,6 +8,7 @@ from bs4 import BeautifulSoup
 
 from src.config import Config
 from src.observability.logger import get_logger
+from src.data.chunking import context_aware_chunk_text
 
 logger = get_logger(__name__)
 
@@ -176,19 +177,7 @@ class USCodeClient:
         return heading.get_text(" ", strip=True) if heading else ""
 
     def _chunk_text(self, text: str, chunk_tokens: int = 512, overlap: int = 100) -> List[str]:
-        words = text.split()
-        token_per_word = 0.75
-        chunk_words = max(1, int(chunk_tokens * token_per_word))
-        overlap_words = max(0, int(overlap * token_per_word))
-        chunks = []
-        index = 0
-        while index < len(words):
-            chunk = words[index:index + chunk_words]
-            if not chunk:
-                break
-            chunks.append(" ".join(chunk))
-            index += max(1, chunk_words - overlap_words)
-        return chunks
+        return [chunk for _, chunk in context_aware_chunk_text(text, chunk_tokens=chunk_tokens, overlap=overlap)]
 
 
 if __name__ == "__main__":

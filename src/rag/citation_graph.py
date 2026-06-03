@@ -9,6 +9,7 @@ from tqdm import tqdm
 from src.agent.citation import extract_citations_from_text
 from src.config import Config
 from src.observability.logger import get_logger
+from src.rag.treatment_extractor import extract_treatment_signal
 
 logger = get_logger(__name__)
 
@@ -150,14 +151,31 @@ class CitationGraph:
         for alias in [node.node_id, node.label, *node.aliases]:
             self._register_alias(alias, node.node_id)
 
-    def add_edge(self, source_id: str, target_id: str, relation: str, weight: float = 1.0):
+    def add_edge(self, source_id: str, target_id: str, relation: str, weight: float = 1.0, **attrs):
         if not source_id or not target_id or source_id == target_id:
             return
-        edge = {"relation": relation, "weight": float(weight)}
+        edge = {"relation": relation, "weight": float(weight), **{k: v for k, v in attrs.items() if v is not None}}
         current = self.out_edges[source_id].get(target_id)
         if current is None or edge["weight"] >= float(current.get("weight", 0.0)):
+            if current:
+                merged = dict(current)
+                merged.update(edge)
+                edge = merged
             self.out_edges[source_id][target_id] = edge
             self.in_edges[target_id][source_id] = edge
+
+    def _apply_treatment_signal(self, source_id: str, target_id: str, treatment: str, confidence: float, excerpt: str):
+        current = self.out_edges.get(source_id, {}).get(target_id)
+        if not current:
+            return
+        current_treatment = current.get("treatment") or "cited"
+        current_confidence = float(current.get("confidence", 0.0) or 0.0)
+        if current_treatment == "cited" or confidence >= current_confidence:
+            current["treatment"] = treatment
+            current["confidence"] = float(confidence)
+            if excerpt:
+                current["excerpt"] = excerpt
+            self.in_edges[target_id][source_id] = current
 
     def _load_cases(self, cases_parquet: str | None = None, raw_dir: str | None = None):
         cases_df = pd.DataFrame()
@@ -359,7 +377,16 @@ class CitationGraph:
             for citation in extract_citations_from_text(str(source_text)):
                 target_id = self._resolve_alias(citation)
                 if target_id:
-                    self.add_edge(source_id, target_id, relation="text_cites", weight=0.7)
+                    signal = extract_treatment_signal(str(source_text), citation)
+                    self.add_edge(
+                        source_id,
+                        target_id,
+                        relation="text_cites",
+                        weight=0.7,
+                        treatment=signal.treatment,
+                        confidence=signal.confidence,
+                        excerpt=signal.excerpt,
+                    )
 
         for source_id, target_id in pending_case_edges:
             if target_id in self.nodes:
@@ -371,6 +398,45 @@ class CitationGraph:
             "out_edges": sum(len(targets) for targets in self.out_edges.values()),
             "path": self.path,
         }
+
+    def refresh_treatment_signals(self, cases_parquet: str | None = None, statutes_parquet: str | None = None,
+                                  regs_parquet: str | None = None, raw_cases_dir: str | None = None):
+        cases_df, raw_case_map = self._load_cases(cases_parquet=cases_parquet, raw_dir=raw_cases_dir)
+        statutes_df = pd.read_parquet(statutes_parquet) if statutes_parquet and os.path.exists(statutes_parquet) else pd.DataFrame()
+        regs_df = pd.read_parquet(regs_parquet) if regs_parquet and os.path.exists(regs_parquet) else pd.DataFrame()
+
+        text_sources = []
+        if not cases_df.empty:
+            text_sources.extend(("case", row) for _, row in cases_df.iterrows())
+        if not statutes_df.empty:
+            text_sources.extend(("statute", row) for _, row in statutes_df.iterrows())
+        if not regs_df.empty:
+            text_sources.extend(("regulation", row) for _, row in regs_df.iterrows())
+
+        updated = 0
+        for source_kind, row in tqdm(text_sources, desc="Refreshing treatment signals", unit="chunk"):
+            if source_kind == "case":
+                source_id = _case_node_id(row.get("parent_opinion_id"))
+                source_text = row.get("text") or ""
+            elif source_kind == "statute":
+                source_id = _statute_node_id(row.get("title_number"), row.get("section_number"))
+                source_text = row.get("section_text") or ""
+            else:
+                source_id = _regulation_node_id(row.get("cfr_title"), row.get("cfr_part"), row.get("cfr_section"))
+                source_text = row.get("section_text") or ""
+
+            if not source_text or source_id not in self.out_edges:
+                continue
+
+            for citation in extract_citations_from_text(str(source_text)):
+                target_id = self._resolve_alias(citation)
+                if target_id and target_id in self.out_edges.get(source_id, {}):
+                    signal = extract_treatment_signal(str(source_text), citation)
+                    self._apply_treatment_signal(source_id, target_id, signal.treatment, signal.confidence, signal.excerpt)
+                    updated += 1
+
+        self.save()
+        return {"updated_edges": updated, "path": self.path}
 
     def node_for_result(self, result: dict, source_kind: str) -> str | None:
         meta = (result or {}).get("metadata", {}) or {}
@@ -439,6 +505,9 @@ class CitationGraph:
                     "distance": next_depth,
                     "score": score,
                     "relation": edge.get("relation", "linked"),
+                    "treatment": edge.get("treatment"),
+                    "confidence": edge.get("confidence"),
+                    "excerpt": edge.get("excerpt"),
                     "direction": direction,
                     "seed_node_id": current,
                 }

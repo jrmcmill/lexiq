@@ -3,16 +3,17 @@ from datetime import datetime
 import uuid
 import os
 import sys
+import re
 
 REPO_ROOT = os.path.abspath(os.path.dirname(__file__))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from src.observability.logger import get_logger
-from src.config import Config, get_device
-from src.documents.session_store import SessionDocumentStore
-from src.agent.graph import run_query
-from src.ui_helpers import average_relevance, coerce_distance
+from src.observability.logger import get_logger  # noqa: E402
+from src.config import Config, get_device  # noqa: E402
+from src.documents.session_store import SessionDocumentStore  # noqa: E402
+from src.agent.graph import run_query  # noqa: E402
+from src.ui_helpers import average_relevance, coerce_distance  # noqa: E402
 
 logger = get_logger(__name__)
 
@@ -34,6 +35,11 @@ st.sidebar.markdown("# LexIQ")
 st.sidebar.write(f"Model: {Config.OLLAMA_MODEL}")
 st.sidebar.write(f"Device: {get_device()}")
 st.sidebar.divider()
+# Qwen3 thinking mode toggle
+thinking_default = getattr(Config, 'OLLAMA_THINKING_MODE', False)
+thinking_mode = st.sidebar.checkbox("Enable Qwen3 thinking mode (adds `think` param)", value=thinking_default)
+# Update runtime config based on sidebar toggle so agent calls include the param
+Config.OLLAMA_THINKING_MODE = bool(thinking_mode)
 
 # Initialize filter variables with defaults
 court_filter = None
@@ -136,6 +142,51 @@ def _render_source_badge(status: str | None) -> str:
         "RETRIEVED</span>"
     )
 
+
+def _render_treatment_badge(source: dict) -> str:
+    tag = source.get('treatment_tag') or ''
+    older_tag = source.get('older_authority_tag') or ''
+    badges = []
+    if tag:
+        if 'followed' in tag:
+            color = '#15803d'
+        elif 'overruled' in tag or 'criticized' in tag:
+            color = '#b45309'
+        else:
+            color = '#6b7280'
+        badges.append(
+            f"<span style=\"display:inline-block;margin-left:0.35rem;padding:0.08rem 0.4rem;border-radius:999px;"
+            f"background:{color};color:white;font-size:0.68rem;font-weight:700;vertical-align:middle;\">{tag}</span>"
+        )
+    if older_tag:
+        badges.append(
+            f"<span style=\"display:inline-block;margin-left:0.35rem;padding:0.08rem 0.4rem;border-radius:999px;"
+            f"background:#92400e;color:white;font-size:0.68rem;font-weight:700;vertical-align:middle;\">{older_tag}</span>"
+        )
+    return ''.join(badges)
+
+
+def _render_irac_answer(answer: str):
+    pattern = re.compile(r'^(Issue|Rule|Application|Conclusion):\s*$', re.MULTILINE)
+    matches = list(pattern.finditer(answer or ''))
+    if not matches:
+        st.markdown(answer)
+        return
+
+    sections = []
+    for index, match in enumerate(matches):
+        title = match.group(1)
+        start = match.end()
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(answer)
+        body = answer[start:end].strip()
+        sections.append((title, body))
+
+    for index, (title, body) in enumerate(sections):
+        if index > 0:
+            st.markdown('---')
+        st.markdown(f"<span style='font-variant:small-caps; letter-spacing:0.06em; color:#6b7280; font-size:0.78rem;'>{title}</span>", unsafe_allow_html=True)
+        st.markdown(body)
+
 # Display chat history
 for message in st.session_state.messages:
     with st.chat_message(message["role"]):
@@ -188,7 +239,28 @@ if query:
                     answer = "I could not find relevant information to answer your question. Try rephrasing or searching for related terms."
                 
                 # Display answer
-                st.markdown(answer)
+                if Config.ENABLE_IRAC_FORMAT:
+                    _render_irac_answer(answer)
+                else:
+                    st.markdown(answer)
+
+                if result.get('decomposition_fired') and result.get('research_sub_questions'):
+                    with st.expander("Query breakdown", expanded=False):
+                        for index, item in enumerate(result.get('research_sub_questions') or [], start=1):
+                            st.write(f"{index}. {item}")
+
+                jurisdiction_hint = result.get('jurisdiction_hint') or {}
+                if jurisdiction_hint.get('confidence', 0.0) >= 0.6 and jurisdiction_hint.get('level') not in (None, 'unknown'):
+                    parts = []
+                    if jurisdiction_hint.get('circuit'):
+                        parts.append(f"{jurisdiction_hint.get('circuit')} Circuit")
+                    elif jurisdiction_hint.get('level') == 'scotus':
+                        parts.append('SCOTUS')
+                    elif jurisdiction_hint.get('state'):
+                        parts.append(jurisdiction_hint.get('state'))
+                    else:
+                        parts.append(jurisdiction_hint.get('level').title())
+                    st.info(f"Detected jurisdiction: {parts[0]} — results weighted accordingly.")
                 
                 # Show uploaded documents if available
                 if st.session_state.get("uploaded_docs"):
@@ -204,7 +276,14 @@ if query:
                         try:
                             t = _normalize_display_source_type(u.get('type'))
                             citation = u.get('citation') or 'Unknown'
-                            source = {"type": t, "citation": citation, "distance": coerce_distance(u.get('distance')), "status": "used"}
+                            source = {
+                                "type": t,
+                                "citation": citation,
+                                "distance": coerce_distance(u.get('distance')),
+                                "status": "used",
+                                "treatment_tag": u.get('treatment_tag') or u.get('treatment') or '',
+                                "older_authority_tag": u.get('older_authority_tag') or '',
+                            }
                             sources.append(source)
                             used_source_keys.add(_source_key(source))
                         except Exception:
@@ -222,6 +301,8 @@ if query:
                                     "citation": citation,
                                     "distance": coerce_distance(case.get('distance')),
                                     "status": "retrieved",
+                                    "treatment_tag": case.get('treatment_tag') or case.get('treatment') or '',
+                                    "older_authority_tag": case.get('older_authority_tag') or '',
                                 })
                     except Exception as e:
                         logger.warning(f"Error processing cases: {str(e)}")
@@ -237,6 +318,8 @@ if query:
                                 "citation": citation,
                                 "distance": coerce_distance(statute.get('distance')),
                                 "status": "retrieved" if _source_key({"type": "U.S. Code", "citation": citation}) not in used_source_keys else "used",
+                                "treatment_tag": statute.get('treatment_tag') or statute.get('treatment') or '',
+                                "older_authority_tag": statute.get('older_authority_tag') or '',
                             })
                 except Exception as e:
                     logger.warning(f"Error processing statutes: {str(e)}")
@@ -252,6 +335,8 @@ if query:
                                 "citation": citation,
                                 "distance": coerce_distance(reg.get('distance')),
                                 "status": "retrieved" if _source_key({"type": "Regulation", "citation": citation}) not in used_source_keys else "used",
+                                "treatment_tag": reg.get('treatment_tag') or reg.get('treatment') or '',
+                                "older_authority_tag": reg.get('older_authority_tag') or '',
                             })
                 except Exception as e:
                     logger.warning(f"Error processing regulations: {str(e)}")
@@ -267,6 +352,8 @@ if query:
                                 "citation": citation,
                                 "distance": coerce_distance(textbook.get('distance')),
                                 "status": "retrieved" if _source_key({"type": "Textbook", "citation": citation}) not in used_source_keys else "used",
+                                "treatment_tag": textbook.get('treatment_tag') or textbook.get('treatment') or '',
+                                "older_authority_tag": textbook.get('older_authority_tag') or '',
                             })
                 except Exception as e:
                     logger.warning(f"Error processing textbooks: {str(e)}")
@@ -282,10 +369,34 @@ if query:
                         st.caption(f"{used_count} used in prompt, {retrieved_only_count} retrieved only")
                         for source in sources:
                             badge = _render_source_badge(source.get('status'))
+                            treatment_badge = _render_treatment_badge(source)
                             st.markdown(
-                                f"**{source['type']}**: {source['citation']} {badge}",
+                                f"**{source['type']}**: {source['citation']} {badge}{treatment_badge}",
                                 unsafe_allow_html=True,
                             )
+
+                if result.get('answer_attribution'):
+                    grounding_pct = result.get('answer_grounding_percentage')
+                    if grounding_pct is None:
+                        grounding_pct = 0.0
+                    if any(item.get('label') != 'grounded' for item in result.get('answer_attribution') or []):
+                        with st.expander("Answer grounding analysis", expanded=False):
+                            st.write(f"Grounding score: {grounding_pct:.1f}%")
+                            for item in result.get('answer_attribution') or []:
+                                label = item.get('label')
+                                if label == 'grounded':
+                                    color = '#166534'
+                                elif label == 'partial':
+                                    color = '#b45309'
+                                else:
+                                    color = '#b91c1c'
+                                st.markdown(
+                                    f"<span style='color:{color};font-weight:700;'>{label.title()}</span> "
+                                    f"<span style='color:#374151;'>({item.get('score', 0.0):.2f})</span> — "
+                                    f"{item.get('sentence')}<br/>"
+                                    f"<span style='color:#6b7280;'>Best source: {item.get('best_source_id') or 'n/a'}</span>",
+                                    unsafe_allow_html=True,
+                                )
                 
                 # Calculate and display metrics
                 metrics_col1, metrics_col2, metrics_col3 = st.columns(3)
@@ -363,5 +474,5 @@ if query:
                 # Try to provide more debugging info
                 try:
                     logger.debug(f"Result type: {type(result)}, Result: {result}")
-                except:
+                except Exception:
                     pass

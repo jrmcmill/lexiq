@@ -24,7 +24,7 @@ class DocumentComparator:
         prompt = f"You are a legal document analyst. Compare the following two documents and produce a structured analysis with these sections:\n\n1. KEY SIMILARITIES: bullet points of substantive similarities\n2. KEY DIFFERENCES: bullet points of substantive differences\n3. MISSING FROM {label_a}: provisions/clauses in B but not A\4. MISSING FROM {label_b}: provisions/clauses in A but not B\n5. RISK FLAGS: any legal risks, inconsistencies, or concerning language\n6. OVERALL ASSESSMENT: 2-3 sentence summary\n\nDocument A ({label_a}):\n{ta}\n\nDocument B ({label_b}):\n{tb}\n\nRespond with the six numbered sections only."
         payload = {"model": self.model, "prompt": prompt, "stream": False}
         try:
-            resp = requests.post(f"{self.base}/api/generate", json=payload, timeout=60)
+            resp = requests.post(f"{self.base}/api/generate", json=payload, timeout=None)
             resp.raise_for_status()
             text = resp.text
         except requests.exceptions.RequestException as e:

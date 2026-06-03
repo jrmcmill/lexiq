@@ -5,10 +5,22 @@ from bs4 import BeautifulSoup
 import pandas as pd
 from tqdm import tqdm
 import pdfplumber
+from PIL import Image
 from src.observability.logger import get_logger
 from src.agent.citation import format_bluebook_case, extract_citations_from_text
 from src.data.uscode import USCodeClient
 from src.data.ecfr import ECFRClient
+from src.data.chunking import context_aware_chunk_text
+
+try:
+    from pdf2image import convert_from_path
+except Exception:
+    convert_from_path = None
+
+try:
+    import pytesseract
+except Exception:
+    pytesseract = None
 
 logger = get_logger(__name__)
 
@@ -23,19 +35,7 @@ class Preprocessor:
         return BeautifulSoup(html or "", "html.parser").get_text()
 
     def _chunk_text(self, text, chunk_tokens=512, overlap=100):
-        words = text.split()
-        token_per_word = 0.75
-        chunk_words = int(chunk_tokens * token_per_word)
-        overlap_words = int(overlap * token_per_word)
-        chunks = []
-        i = 0
-        idx = 0
-        while i < len(words):
-            part = words[i:i+chunk_words]
-            chunks.append((idx, " ".join(part)))
-            idx += 1
-            i += max(1, chunk_words-overlap_words)
-        return chunks
+        return context_aware_chunk_text(text, chunk_tokens=chunk_tokens, overlap=overlap)
 
     def _chunk_page_text(self, text: str, chunk_tokens: int = 512, overlap: int = 100):
         cleaned = re.sub(r"\s+", " ", (text or "")).strip()
@@ -68,6 +68,31 @@ class Preprocessor:
                 break
         return heading or fallback
 
+    def _ocr_page_text(self, path: str, page_number: int) -> str:
+        if convert_from_path is None or pytesseract is None:
+            return ''
+
+        try:
+            images = convert_from_path(path, first_page=page_number, last_page=page_number)
+        except Exception as exc:
+            logger.warning(f"Could not render page {page_number} for OCR in {os.path.basename(path)}: {exc}")
+            return ''
+
+        if not images:
+            return ''
+
+        page_image = images[0]
+        if not isinstance(page_image, Image.Image):
+            return ''
+
+        try:
+            ocr_text = pytesseract.image_to_string(page_image)
+        except Exception as exc:
+            logger.warning(f"Could not OCR page {page_number} in {os.path.basename(path)}: {exc}")
+            return ''
+
+        return ocr_text or ''
+
     def _parse_textbook_pdf(self, path: str, filename: str):
         records = []
         try:
@@ -82,6 +107,8 @@ class Preprocessor:
 
                 for page_number, page in enumerate(pdf.pages, start=1):
                     page_text = page.extract_text() or ''
+                    if not page_text.strip():
+                        page_text = self._ocr_page_text(path, page_number) or ''
                     if not page_text.strip():
                         continue
                     lines = [line for line in page_text.splitlines() if line and line.strip()]

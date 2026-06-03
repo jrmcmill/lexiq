@@ -167,6 +167,10 @@ class Indexer:
                 'section_number': row.section_number,
                 'section_heading': row.section_heading,
                 'usc_citation': row.usc_citation,
+                'package_id': row.get('package_id'),
+                'granule_id': row.get('granule_id'),
+                'date_issued': row.get('date_issued'),
+                'chunk_index': row.get('chunk_index'),
             })
         if not ids:
             logger.info("No statute chunks to index")
@@ -234,6 +238,7 @@ class Indexer:
                 'cfr_section': row.cfr_section,
                 'cfr_citation': row.cfr_citation,
                 'section_heading': row.section_heading,
+                'chunk_index': row.get('chunk_index'),
             })
         if not ids:
             logger.info("No regulation chunks to index")

@@ -3,6 +3,8 @@ import logging.handlers
 import json
 from datetime import datetime
 import os
+import time
+from contextlib import contextmanager
 
 LOG_DIR = os.path.join(os.getcwd(), "logs")
 if not os.path.exists(LOG_DIR):
@@ -34,3 +36,13 @@ def get_logger(name: str) -> logging.Logger:
     logger.addHandler(sh)
     logger.addHandler(fh)
     return logger
+
+
+@contextmanager
+def timing_span(logger: logging.Logger, name: str):
+    start = time.perf_counter()
+    try:
+        yield
+    finally:
+        elapsed = time.perf_counter() - start
+        logger.info(f"[timing] {name}: {elapsed:.3f}s")

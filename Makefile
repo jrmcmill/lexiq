@@ -18,6 +18,10 @@ setup-citation-graph:
 	# Rebuild only the citation graph from existing raw and processed data
 	.venv/bin/python scripts/setup_citation_graph.py
 
+setup-treatment:
+	# Refresh only citation-graph treatment signals on the existing graph
+	.venv/bin/python scripts/setup_treatment.py
+
 setup-textbooks:
 	# Process local textbook PDFs and index them into the shared corpus
 	.venv/bin/python scripts/setup_textbooks.py
